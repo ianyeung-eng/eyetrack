@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="UTF-8">
+<title>眼球追蹤 + micro:bit 通訊（使用 WebGazer）</title>
+<style>
+  #status { padding: 10px; border-radius: 6px; margin: 10px 0; text-align: center; }
+  .success { background: #e6ffed; color: #28A745; }
+  .error   { background: #ffe6e6; color: #DC3545; }
+  #gazeIndicator {
+    position: absolute;
+    width: 40px;
+    height: 40px;
+    background: red;
+    border-radius: 50%;
+    pointer-events: none;
+    transform: translate(-50%, -50%);
+    opacity: 0.7;
+    transition: all 0.05s ease;
+    z-index: 9999;
+  }
+  video { position: absolute; top: 10px; right: 10px; width: 200px; border: 2px solid #ccc; }
+</style>
+<!-- 引入 WebGazer.js（官方 CDN） -->
+<script src="https://cdn.jsdelivr.net/npm/webgazer@3.4.0/dist/webgazer.min.js"></script>
+</head>
+<body>
+
+<button id="connectBluetooth">連線 micro:bit (藍牙)</button>
+<button id="connectUSB">連線 micro:bit (USB)</button>
+<div id="status">請先連線 micro:bit，然後允許使用相機開始眼球追蹤</div>
+
+<!-- 紅色目光指標 -->
+<div id="gazeIndicator"></div>
+
+<!-- webcam 畫面（可選顯示） -->
+<video id="webcam" autoplay playsinline muted></video>
+
+<script>
+/* ==================== micro:bit 通訊 Template ==================== */
+
+// micro:bit UART UUIDs
+const UART_SERVICE_UUID           = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const UART_TX_CHARACTERISTIC_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"; // micro:bit → JS
+const UART_RX_CHARACTERISTIC_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"; // JS → micro:bit
+
+let uBitDevice = null;
+let rxCharacteristic = null;
+let serialPort = null;
+
+const gazeIndicator = document.getElementById("gazeIndicator");
+
+function setStatus(msg, isError = false) {
+  const el = document.getElementById("status");
+  el.textContent = msg;
+  el.className = isError ? "error" : "success";
+}
+
+/* ------------------- 藍牙連接 ------------------- */
+async function connectBluetooth() {
+  try {
+    setStatus("正在搜尋 micro:bit (藍牙)...");
+    uBitDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: "BBC micro:bit" }],
+      optionalServices: [UART_SERVICE_UUID]
+    });
+
+    uBitDevice.addEventListener("gattserverdisconnected", onBluetoothDisconnected);
+    const server = await uBitDevice.gatt.connect();
+    const service = await server.getPrimaryService(UART_SERVICE_UUID);
+    
+    const txChar = await service.getCharacteristic(UART_TX_CHARACTERISTIC_UUID);
+    await txChar.startNotifications();
+    txChar.addEventListener("characteristicvaluechanged", handleBluetoothData);
+    
+    rxCharacteristic = await service.getCharacteristic(UART_RX_CHARACTERISTIC_UUID);
+
+    setStatus("✅ 藍牙已成功連接到 micro:bit，眼球追蹤啟動中...", false);
+    startEyeTracking();
+  } catch (err) {
+    setStatus("❌ 藍牙連接失敗: " + err.message, true);
+    console.error(err);
+  }
+}
+
+function onBluetoothDisconnected() {
+  setStatus("⚠️ micro:bit 藍牙已斷線", true);
+  uBitDevice = null;
+  rxCharacteristic = null;
+}
+
+/* ------------------- USB 序列連接 ------------------- */
+async function connectUSB() {
+  try {
+    setStatus("請選擇 micro:bit 的序列埠 (USB)...");
+    serialPort = await navigator.serial.requestPort();
+    await serialPort.open({ baudRate: 9600 });
+
+    setStatus("✅ USB 已成功連接到 micro:bit，眼球追蹤啟動中...", false);
+    startEyeTracking();
+    
+    // USB 讀取（若需要接收 micro:bit 資料）
+    const reader = serialPort.readable.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (let line of lines) {
+        line = line.trim();
+        if (line) console.log("micro:bit (USB) 傳來:", line);
+      }
+    }
+  } catch (err) {
+    setStatus("❌ USB 連接失敗: " + err.message, true);
+    console.error(err);
+  }
+}
+
+function handleBluetoothData(event) {
+  const value = event.target.value;
+  const text = new TextDecoder().decode(value).trim();
+  if (text) console.log("micro:bit 傳來:", text);
+}
+
+/* ------------------- 發送字串給 micro:bit ------------------- */
+async function sendToMicrobit(message) {
+  const data = message + "\n";
+  const encoder = new TextEncoder();
+
+  try {
+    if (serialPort?.writable) {
+      const writer = serialPort.writable.getWriter();
+      await writer.write(encoder.encode(data));
+      writer.releaseLock();
+      return;
+    }
+    if (rxCharacteristic) {
+      await rxCharacteristic.writeValue(encoder.encode(data));
+      return;
+    }
+  } catch (err) {
+    setStatus("❌ 發送失敗: " + err.message, true);
+    console.error(err);
+  }
+}
+
+/* ------------------- 眼球追蹤啟動（使用 WebGazer） ------------------- */
+async function startEyeTracking() {
+  try {
+    // 啟動 WebGazer
+    await webgazer.setGazeListener((data, timestamp) => {
+      if (data == null) return;
+      const x = data.x;
+      const y = data.y;
+
+      // 更新紅色指標
+      gazeIndicator.style.left = x + "px";
+      gazeIndicator.style.top = y + "px";
+
+      // 發送到 micro:bit
+      const msg = `X:${Math.round(x)},Y:${Math.round(y)}`;
+      sendToMicrobit(msg);
+    }).begin();
+
+    // 顯示 webcam（WebGazer 內建會顯示自己的 video，可隱藏原 video）
+    webgazer.showVideo(false);  // 隱藏 WebGazer 的 video（避免重複）
+    webgazer.showPredictionPoints(false);  // 可開啟看校準點：true
+
+    setStatus("✅ 眼球追蹤已啟動！紅色圓點會跟隨你的目光（建議點擊螢幕幾處校準）", false);
+  } catch (err) {
+    setStatus("❌ 眼球追蹤啟動失敗（請檢查相機權限或瀏覽器相容性）: " + err.message, true);
+    console.error(err);
+  }
+}
+
+/* ------------------- 按鈕綁定 ------------------- */
+document.getElementById("connectBluetooth").addEventListener("click", connectBluetooth);
+document.getElementById("connectUSB").addEventListener("click", connectUSB);
+
+// 若想不連 micro:bit 直接測試追蹤，可取消註解下面這行
+// startEyeTracking();
+
+</script>
+</body>
+</html>
